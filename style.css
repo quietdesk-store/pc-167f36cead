@@ -765,3 +765,8 @@ html:root[data-art]:not([data-art="E10"]) #view .homehero h1::after{color:#E4C98
 
 /* お試し版：製品版へのリンクを読める色に（2026-11-27） */
 html:root .demobar a{color:#FFF6E2!important;text-decoration:underline}
+
+/* Future bills notice: informational only. */
+.future-bill-warning { text-align:left; margin:12px 0; padding:12px 14px; border:2px solid #956000; border-radius:10px; background:#fff6df; color:#3a2b0a; font-size:14px; line-height:1.45; }
+.future-bill-warning strong { display:block; font-size:15px; }
+.future-bill-warning p { margin:6px 0 0; }

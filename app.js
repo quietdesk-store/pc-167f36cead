@@ -449,6 +449,28 @@
     return n;
   }
 
+  // Display only: future occurrences not fully covered by the engine's bill deduction.
+  function upcomingUncoveredBills(state, today, result) {
+    const horizon = state.mode === "variable"
+      ? E.toDays(today) + Math.max(1, Number(state.windowDays) || 14) - 1
+      : E.toDays(result.payday) - 1;
+    const cushion = state.mode === "variable" ? (state.cushionDays == null ? 30 : Math.max(0, Number(state.cushionDays) || 0)) : 0;
+    const coveredEnd = horizon + cushion, last = E.toDays(today) + 31;
+    if (!Number.isFinite(coveredEnd) || coveredEnd >= last) return null;
+    const from = E.fromDays(coveredEnd + 1), to = E.fromDays(last);
+    let total = 0, first = null, partial = false;
+    for (const b of state.bills || []) {
+      const amount = Number(b.amount) || 0;
+      if (amount <= 0) continue;
+      const dues = E.duesBetween(b, from, to);
+      if (!dues.length) continue;
+      total += amount * dues.length;
+      if (!first || dues[0] < first) first = dues[0];
+      if (E.monthsOf(b.every) > 1 && !E.duesBetween(b, today, E.fromDays(coveredEnd)).length && E.nextDue(b, today)) partial = true;
+    }
+    return first ? { total, first, partial } : null;
+  }
+
   function todayView() {
     const t = todayStr(), r = E.compute(S, t);
     const hero = el("section", "card hero");
@@ -486,6 +508,16 @@
     hero.append(moreHero);
     if (r.safeToday <= 0) hero.insertBefore(raw("p", "zero-explanation", tt("Your estimate is zero today. You can check the calculation and your amounts in Settings.", "今日の目安は0です。計算の説明と入れた金額は「設定」で見られます。")), moreHero);
     view.append(hero);
+    // A separate card preserves the approved hero artwork and its proportions.
+    const uncovered = upcomingUncoveredBills(S, t, r);
+    if (uncovered) {
+      const warning = el("section", "future-bill-warning");
+      warning.setAttribute("role", "note");
+      warning.append(raw("strong", null, tt("Total bills not fully deducted from today’s amount: " + fmt(uncovered.total), "今日の金額から全額は引かれていない支払い：" + fmt(uncovered.total))));
+      warning.append(raw("p", null, tt("Earliest due: " + fmtDate(uncovered.first) + ".", "一番近い支払日：" + fmtDate(uncovered.first) + "。")));
+      warning.append(raw("p", null, tt("If needed, add money to “Money to keep aside.” Check for double counting when these bills are included.", "必要なら「いま残しておくお金」に入れ、後で二重にならないか確認。")));
+      view.append(warning);
+    }
     { // 今日使ったお金をホームですぐ記録（2026-11-17 本人指示）
       const qc = el("section", "card"); qc.id = "home-rec"; qc.append(raw("h2", null, tt("Record today’s spending", "今日使ったお金を記録")));
       const qa = input("h-amt", "text", "", { inputmode: "decimal", placeholder: tr("Amount"), "aria-label": tt("Amount you spent today", "今日使った金額") });
