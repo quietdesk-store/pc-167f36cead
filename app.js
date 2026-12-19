@@ -585,7 +585,7 @@
       const demoOrder = CFG.demo ? view.querySelector(".card") : null; if (demoOrder) demoOrder.after(sn); else view.insertBefore(sn, view.firstChild);
       if (CFG.demo && !S.demoTipDone) {
         const tip = el("section", "card"); tip.append(el("h2", null, tt("Try a sample purchase", "例の買い物を、ためしてみる")));
-        tip.append(raw("p", null, tt("Scroll down to “If you buy this” and enter a price to see how much you could still spend today.", "下の「これを買ったら」の欄に値段を入れると、今日あといくら使えるか分かります。")), raw("p", "sub", tt("Try all the features. The demo lets you keep up to " + CFG.demoLimit + " spending entries.", "ぜんぶの機能をためせます。使ったお金は" + CFG.demoLimit + "回まで記録できます。")), button(tt("Got it, hide this", "分かった（これを消す）"), "link", () => { S.demoTipDone = true; save(); render(); }));
+        tip.append(raw("p", null, tt("Try it: see what buying a coffee (4) does to today’s number. Nothing is saved.", "ためしに：コーヒー（4）を買うと、今日の数字がどう変わるか見てみましょう。記録には残りません。")), button(tt("Try a coffee (4)", "コーヒー（4）で試す"), "", () => { const f = document.getElementById("f-amt"); if (!f) return; f.value = "4"; f.dispatchEvent(new Event("input")); f.scrollIntoView({ block: "center", behavior: "smooth" }); }), raw("p", "sub", tt("Try all the features. The demo lets you keep up to " + CFG.demoLimit + " spending entries.", "ぜんぶの機能をためせます。使ったお金は" + CFG.demoLimit + "回まで記録できます。")), button(tt("Got it, hide this", "分かった（これを消す）"), "link", () => { S.demoTipDone = true; save(); render(); }));
         view.insertBefore(tip, sn.nextSibling);
       }
     }
