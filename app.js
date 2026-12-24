@@ -26,8 +26,9 @@
   let overdueChoiceId = null, incomeChoiceId = null;
   // 支払い日を動かしても、すでに払った同じ回を未払いとして再計上しない
   function rebasePaidOccurrence(b, nextDue) {
-    const oldDue = b.due;
-    if (b.paidThrough && b.paidThrough === oldDue) {
+    const oldDue = b.due, nx = E.nextDue(b, todayStr()), gap = (d) => Math.abs(E.toDays(nextDue) - E.toDays(d));
+    // 2026-12-24 選んだ日が「次の回」に近ければ、次の回の日にちを変えたとみなす（払った回は動かさない）。払った回に近ければ、払った回の訂正
+    if (b.paidThrough && b.paidThrough === oldDue && !(nx && gap(nx) < gap(oldDue))) {
       (S.paid || []).forEach((p) => { if (p.billId === b.id && p.for === oldDue) p.for = nextDue; });
       b.paidThrough = nextDue;
     }
@@ -104,7 +105,7 @@
   const looksOurs = (o) => !!o && typeof o === "object" && o.v === 1 && ("balance" in o || "bills" in o || "spends" in o || "setup" in o) && ["income", "spends", "bills", "paid", "keeps"].every((k) => o[k] == null || Array.isArray(o[k]));
   function restoreFrom(o) {
     if (!looksOurs(o)) throw 0;
-    S = fromSaved(o); save();
+    S = fromSaved(o); save(true);
     flash = saveFailed ? tt("The file was read, but your information couldn’t be saved on this device. Storage may be full or blocked. Check your device’s storage and settings, then try again.", "ファイルは読めましたが、この端末に保存できませんでした。保存場所がいっぱいか、使えない設定かもしれません。端末の空きと設定を確かめてから、もう一度戻してください。") : tr("Your saved information is back.");
     render();
   }
@@ -168,13 +169,29 @@
   function logKeep(name, from, to, removed) { from = Number(from) || 0; if (from === to && !removed) return; (S.keepLog = S.keepLog || []).push({ id: uid(), ts: Date.now(), date: todayStr(), name, from, to, removed: !!removed }); if (S.keepLog.length > 200) S.keepLog = S.keepLog.slice(-200); }
   let S = load();
     document.addEventListener("click", () => { userActed = true; }, true); document.addEventListener("keydown", () => { userActed = true; }, true);
-  function save() { if (loadBroken && (!userActed || (!brokenKept && !rawDownloaded))) { if (userActed) saveFailed = true; return; } try { localStorage.setItem(KEY, JSON.stringify(S)); saveFailed = false; } catch (e) { saveFailed = true; } }
+  // 2026-12-24 同じアプリを2つの窓で開いた時、もう片方で増えた記録を消さない（前に見た形と比べて、変わった所だけを合わせる）
+  const readRaw = () => { try { return localStorage.getItem(KEY); } catch (e) { return null; } };
+  let lastRaw = loadBroken ? null : readRaw(), baseS = JSON.stringify(S);
+  const otherSaved = () => { if (lastRaw == null) return null; const c = readRaw(); if (!c || c === lastRaw) return null; try { const o = JSON.parse(c); return looksOurs(o) ? { raw: c, s: fromSaved(o) } : null; } catch (e) { return null; } };
+  function mergeOther(cur) {
+    const base = JSON.parse(baseS), J = (x) => JSON.stringify(x);
+    new Set(Object.keys(cur).concat(Object.keys(base))).forEach((k) => {
+      if (J(cur[k]) === J(base[k])) return;
+      if (J(S[k]) === J(base[k])) { if (cur[k] === undefined) delete S[k]; else S[k] = cur[k]; return; }
+      if (![S[k], cur[k], base[k] || []].every((a) => Array.isArray(a) && a.every((x) => x && x.id))) return; // 両方で変わった1つの値は、いま操作している方を使う
+      const by = (a) => new Map((a || []).map((x) => [x.id, x])), c = by(cur[k]), b = by(base[k]), mine = by(S[k]);
+      S[k] = S[k].filter((x) => c.has(x.id) || !b.has(x.id) || J(x) !== J(b.get(x.id))).map((x) => (b.has(x.id) && c.has(x.id) && J(x) === J(b.get(x.id)) ? c.get(x.id) : x)).concat(cur[k].filter((x) => !mine.has(x.id) && !b.has(x.id)));
+    });
+    if (Array.isArray(S.keeps)) S.keepAmount = Math.round(S.keeps.reduce((a, x) => a + (Number(x.amount) || 0), 0) * 100) / 100;
+  }
+  const syncWindow = () => { if (saveFailed || loadBroken) return; const o = otherSaved(); if (!o) return; S = o.s; lastRaw = o.raw; baseS = JSON.stringify(S); renderKeep(); };
+  function save(replace) { if (loadBroken && (!userActed || (!brokenKept && !rawDownloaded))) { if (userActed) saveFailed = true; return; } if (!replace) { const o = otherSaved(); if (o) mergeOther(o.s); } try { const j = JSON.stringify(S); localStorage.setItem(KEY, j); saveFailed = false; lastRaw = baseS = j; } catch (e) { saveFailed = true; } }
 
   const dec = () => (S.currency === "¥" ? 0 : 2);
   const fmt = (n) => { const m = Math.pow(10, dec()), a = Math.round(Math.abs(Number(n) || 0) * m + 1e-7) / m; return (n < 0 && a > 0 ? "−" : "") + S.currency + a.toLocaleString("en-US", { minimumFractionDigits: dec(), maximumFractionDigits: dec() }); };
   // 数字の読み取り。円以外では「4,50」「1.234,56」のようなコンマの小数も読む（「1,234.56」「1,000」は今までどおり）
   const sepFix = (t) => { const hasC = t.includes(","), hasD = t.includes("."); if (hasC && hasD) return t.lastIndexOf(",") > t.lastIndexOf(".") ? t.replace(/\./g, "").replace(",", ".") : t.replace(/,/g, ""); if (!hasC) return t; if (S.currency === "¥" || /^-?\d{1,3}(,\d{3})+$/.test(t)) return t.replace(/,/g, ""); return /^-?\d+,\d{1,2}$/.test(t) ? t.replace(",", ".") : "x"; };
-  const num = (v) => { const raw0 = String(v == null ? "" : v); if ((raw0.match(/[$＄¥￥€£]/g) || []).length > 1 || (raw0.match(/円/g) || []).length > 1) return NaN; const t0 = sepFix(raw0.replace(/[\s]/g, "").replace(/[$＄¥￥€£円]/g, "").replace(/[\p{P}\p{S}]/gu, (c) => ".,-−．，、－%".includes(c) ? c : "").replace(/[込非]/g, "").replace(/[，、]/g, ",").replace(/[０-９．－]/g, (c) => (c === "．" ? "." : c === "－" ? "-" : String.fromCharCode(c.charCodeAt(0) - 0xFEE0)))); if (!/^-?(\d+\.?\d*|\.\d+)$/.test(t0)) return NaN; const x = Number(t0); if (!isFinite(x) || Math.abs(x) > 1e12) return NaN; const m = Math.pow(10, dec()); return Math.round(x * m) / m; };
+  const num = (v) => { const raw0 = String(v == null ? "" : v); if ((raw0.match(/[$＄¥￥€£]/g) || []).length > 1 || (raw0.match(/円/g) || []).length > 1 || /\d\s*[+＋*＊/／×÷=＝:：]\s*[$＄¥￥€£]?\s*\d/.test(raw0)) return NaN; const t0 = sepFix(raw0.replace(/[\s]/g, "").replace(/(US|CA|AU|C|A)(?=[$＄])/i, "").replace(/[$＄¥￥€£円]/g, "").replace(/[\p{P}\p{S}]/gu, (c) => ".,-−．，、－%".includes(c) ? c : "").replace(/[込非]/g, "").replace(/[，、]/g, ",").replace(/[０-９．－]/g, (c) => (c === "．" ? "." : c === "－" ? "-" : String.fromCharCode(c.charCodeAt(0) - 0xFEE0)))); if (!/^-?(\d+\.?\d*|\.\d+)$/.test(t0)) return NaN; const x = Number(t0); if (!isFinite(x) || Math.abs(x) > 1e12) return NaN; const m = Math.pow(10, dec()); return Math.round(x * m) / m; };
 
   // 設定の数字欄：読めない入力は0にせず、元の数字に戻して知らせる（空にした時だけ0）
   const rdNum = (inp, prev, pct) => { const bad = () => { inp.value = prev; flash = tt("We couldn’t read that number, so we restored the previous value.", "数字を読み取れなかったので、元の数字に戻しました。"); render(); return null; }; if (inp.validity && inp.validity.badInput) return bad(); const t = String(inp.value).trim(); if (t === "") return 0; const v = pct ? Number(sepFix(t.replace(/[０-９．]/g, (c) => (c === "．" ? "." : String.fromCharCode(c.charCodeAt(0) - 0xFEE0))))) : num(t); return isNaN(v) || !isFinite(v) ? bad() : v; };
@@ -191,7 +208,19 @@
   function input(id, type, value, extra) { const i = el("input", null, null, Object.assign({ id, type }, extra || {})); if (!i.getAttribute("aria-label") && i.getAttribute("placeholder")) i.setAttribute("aria-label", /^(ka|aa)-/.test(id || "") || i.getAttribute("placeholder") === "0" ? tt("Amount", "金額") : i.getAttribute("placeholder")); i.value = value == null ? "" : value; return i; }
   function select(id, opts, value) { const s = el("select", null, null, { id }); for (const k in opts) { const o = raw("option", null, opts[k]); o.value = k; if (k === value) o.selected = true; s.append(o); } return s; }
   function button(text, cls, fn) { const b = el("button", cls || "", text, { type: "button" }); b.addEventListener("click", fn); return b; }
-  function say(msg) { flash = msg; render(); }
+  // 2026-12-24 同じボタンを続けて押してしまった時（0.8秒以内）は、2回目を数えない
+  let lastTap = { k: "", at: 0 }; const doubleTap = (k) => { const n = Date.now(), hit = lastTap.k === k && Math.abs(n - lastTap.at) < 800; if (!hit) lastTap = { k, at: n }; return hit; };
+  // 知らせを出すために描き直しても、入れかけの内容を消さない
+  function renderKeep() {
+    const sel = "input[id],select[id]", ok = (e) => /^(s-|h-|l-(?!date)|m-|mi-amt|f-amt|cal-entry-)/.test(e.id) && e.type !== "file", m = {};
+    view.querySelectorAll(sel).forEach((e) => { if (ok(e)) { const d = e.closest("details"); m[e.id] = { v: e.value, c: e.checked, o: !!(d && d.open) }; } });
+    render();
+    view.querySelectorAll(sel).forEach((e) => { const x = ok(e) && m[e.id]; if (!x) return; if (e.type === "checkbox") e.checked = x.c; else e.value = x.v; if (x.o) { const d = e.closest("details"); if (d) d.open = true; } if (e.id === "s-mode") e.dispatchEvent(new Event("change")); if (e.id === "f-amt") e.dispatchEvent(new Event("input")); });
+  }
+  function say(msg) { flash = msg; renderKeep(); }
+  // 消した直後だけ、元に戻すボタンを出す
+  let undoSnap = null;
+  function removeWithUndo(fn) { const p = JSON.stringify(S); fn(); save(); undoSnap = p; focusFlash = true; flash = tt("Deleted.", "削除しました。"); render(); }
   function note(text, cls) { return raw("div", "note " + (cls || ""), text); }
   const ph = (en, ja) => tt(en, ja);
   const langSelect = () => { const s = select("lang", { ja: "日本語", en: "English" }, S.lang); s.addEventListener("change", () => { S.lang = s.value; if (S.setup === false) { S.currency = S.lang === "ja" ? "¥" : "$"; } save(); render(); }); return s; };
@@ -324,7 +353,7 @@
   function jumpToField(id) { const f0 = document.getElementById(id); if (!f0) return false; let d1 = f0.closest("details"); while (d1) { d1.open = true; d1 = d1.parentElement ? d1.parentElement.closest("details") : null; } f0.scrollIntoView({ behavior: "smooth", block: "center" }); setTimeout(() => f0.focus({ preventScroll: true }), 300); return true; }
   function whyCard(t, r) {
     const why = el("details", "card why"); why.append(raw("summary", null, tt("See how today’s amount is calculated", "今日の金額の計算を見る")));
-    const spentT = S.spends.filter((x) => x.date === t).reduce((a, x) => a + x.amount, 0), leftAfter = round2c(r.free + r.spentToday), perDay = r.allowance;
+    const spentT = r.spentToday, leftAfter = round2c(r.free + r.spentToday), perDay = r.allowance;
     const ab4 = Number(r.capAbsorbed) || 0, sub4 = round2c(spentT - ab4);
     const step4 = () => ab4 > 0
       ? tt("4. Of the " + fmt(spentT) + " spent today, " + fmt(ab4) + " was already set aside in your monthly spending caps, so it isn’t subtracted here. Subtract the remaining " + fmt(sub4) + " to get your estimated amount left to spend today.", "④ 今日使った" + fmt(spentT) + "のうち、月の上限内の" + fmt(ab4) + "は先によけているので、ここでは引きません。残りの" + fmt(sub4) + "を引いた額が、今日あと使えるお金の目安です。")
@@ -359,7 +388,7 @@
     const miAmt = input("mi-amt", "text", "", { inputmode: "decimal", placeholder: tr("Amount") }); miAmt.style.margin = "10px 0";
     mi.append(miAmt, button(tt("Record as received today", "今日の入金として記録"), "primary", () => {
       const a3 = num(miAmt.value); if (isNaN(a3) || a3 <= 0) return say(tt("Enter an amount.", "金額を入れてください。"));
-      const ni = { id: uid(), date: t, amount: a3, status: "received", label: "", ts: Date.now() }; S.income.push(ni); const tx = taxOn(ni); save(); flash = tt("Added.", "追加しました。") + (tx > 0 ? " " + taxMsg(tx) : ""); render();
+      const ni = { id: uid(), date: todayStr(), amount: a3, status: "received", label: "", ts: Date.now() }; S.income.push(ni); const tx = taxOn(ni); save(); flash = tt("Added.", "追加しました。") + (tx > 0 ? " " + taxMsg(tx) : ""); render();
     }));
     return mi;
   }
@@ -381,7 +410,7 @@
       const a = num(amt.value);
       if (isNaN(a) || a <= 0) return say(tr("Type an amount, for example 4.50."));
       if (CFG.demo && S.spends.length >= CFG.demoLimit) return say(tr("You have " + CFG.demoLimit + " spending entries. Your entries are still here. Get the full app to add more."));
-      if (dDate.value && dDate.value < todayStr()) { spendMessage.textContent = tt("For past dates, use the calendar.", "過去の日の記録はカレンダーから入力してください。"); return; }
+      if (dDate.value && dDate.value !== t && dDate.value < todayStr()) { spendMessage.textContent = tt("For past dates, use the calendar.", "過去の日の記録はカレンダーから入力してください。"); return; }
       const nowD = todayStr(), dv = dDate.value && dDate.value !== t && dDate.value <= nowD ? dDate.value : nowD; S.spends.push({ id: uid(), date: dv, amount: a, cat, ts: Date.now(), historyOnly: dv < nowD && !!(S.balance && S.balance.asOf && dv <= S.balance.asOf), memo: dMemo.value.trim() }); let favFull = false; if (favChk.checked) { S.favs = S.favs || []; if (!S.favs.some((f) => f.cat === cat && f.amount === a)) { if (S.favs.length >= 8) favFull = true; else S.favs.push({ cat, amount: a }); } S.hideUsual = (S.hideUsual || []).filter((k) => k !== cat + "|" + a); } save(); focusFlash = true; flash = tt("Saved. To edit it, go to “View or edit records.”", "記録しました。まちがえたら「今月の記録」で直せます。") + (favFull ? tt(" Usual spending is full (8). Remove one with ✕ to add this.", " 「いつもの支出」は8個までです。いっぱいなので入れませんでした。✕で1つ外すと入れられます。") : ""); render();
     });
     add.style.width = "100%";
@@ -397,7 +426,7 @@
         const wrap = el("div", "usualwrap");
         const ub = button("", "usualbtn", () => {
           if (CFG.demo && S.spends.length >= CFG.demoLimit) return say(tr("You have " + CFG.demoLimit + " spending entries. Your entries are still here. Get the full app to add more."));
-          S.spends.push({ id: uid(), date: todayStr(), amount: Number(oa), cat: oc, ts: Date.now() }); save(); flash = ""; render();
+          if (doubleTap("usual|" + k)) return; S.spends.push({ id: uid(), date: todayStr(), amount: Number(oa), cat: oc, ts: Date.now() }); save(); flash = tt("Saved. To edit it, go to “View or edit records.”", "記録しました。まちがえたら「今月の記録」で直せます。"); render();
         });
         const tx = el("span", "tx"); tx.append(raw("span", "nm", tr(oc)), raw("span", "am", fmt(Number(oa)))); ub.append(icon(oc), tx); wrap.append(ub);
         { const x = button("✕", "link xbtn", () => { if (favKeys.indexOf(k) >= 0) S.favs = S.favs.filter((f) => f.cat + "|" + f.amount !== k); else { S.hideUsual = S.hideUsual || []; S.hideUsual.push(k); } save(); render(); }); x.setAttribute("aria-label", tt("Remove from usual spending (your records stay)", "いつもの支出から消す（記録は残ります）")); wrap.append(x); }
@@ -476,12 +505,12 @@
     const hero = el("section", "card hero");
     hero.append(el("h1", null, "Money you can use today"));
     { const fl = Math.floor(r.safeToday * Math.pow(10, dec()) + 1e-6) / Math.pow(10, dec()), bg = raw("div", "big" + (r.status === "over" ? " over" : ""), fmt(fl)); bg.setAttribute("data-len", String(fmt(fl).length)); bg.style.cursor = "pointer"; bg.setAttribute("role", "button"); bg.setAttribute("tabindex", "0"); bg.setAttribute("aria-label", tt("Record today’s spending", "今日使ったお金を記録")); bg.addEventListener("click", () => goRecord()); bg.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); goRecord(); } }); hero.append(bg); }
-    { const sp0 = S.spends.filter((x) => x.date === t).reduce((q, x) => q + (Number(x.amount) || 0), 0), cap0 = Math.floor((Number(r.allowance) || 0) * Math.pow(10, dec()) + 1e-6) / Math.pow(10, dec()); if (sp0 > 0 && cap0 > 0) { const mt = el("div", "meter"); const mf = el("div", "meterfill"); const ab = Number(r.capAbsorbed) || 0, eff = Math.max(0, sp0 - ab); mf.style.width = Math.min(100, Math.round(eff / cap0 * 100)) + "%"; if (eff > cap0) mf.classList.add("over"); mt.append(mf); hero.append(mt, raw("p", "sub", tt("Spent today: " + fmt(sp0) + ". Today’s estimate: " + fmt(cap0) + ".", "今日使った額：" + fmt(sp0) + "（今日の目安：" + fmt(cap0) + "）") + (ab > 0 ? tt(" Of that, " + fmt(ab) + " was within your monthly spending caps, so it does not reduce today’s amount.", "。うち " + fmt(ab) + " は使い道ごとの月の上限の中なので、今日の額からは引きません。") : ""))); } }   // 今日の枠も切り捨て（今日使えるお金と同じ。四捨五入だと引き算が1円合わなかった）
+    { const sp0 = r.spentToday, cap0 = Math.floor((Number(r.allowance) || 0) * Math.pow(10, dec()) + 1e-6) / Math.pow(10, dec()); if (sp0 > 0 && cap0 > 0) { const mt = el("div", "meter"); const mf = el("div", "meterfill"); const ab = Number(r.capAbsorbed) || 0, eff = Math.max(0, sp0 - ab); mf.style.width = Math.min(100, Math.round(eff / cap0 * 100)) + "%"; if (eff > cap0) mf.classList.add("over"); mt.append(mf); hero.append(mt, raw("p", "sub", tt("Spent today: " + fmt(sp0) + ". Today’s estimate: " + fmt(cap0) + ".", "今日使った額：" + fmt(sp0) + "（今日の目安：" + fmt(cap0) + "）") + (ab > 0 ? tt(" Of that, " + fmt(ab) + " was within your monthly spending caps, so it does not reduce today’s amount.", "。うち " + fmt(ab) + " は使い道ごとの月の上限の中なので、今日の額からは引きません。") : ""))); } }   // 今日の枠も切り捨て（今日使えるお金と同じ。四捨五入だと引き算が1円合わなかった）
     { const adv = adviceNote(r, t); if (adv) hero.append(adv); }
     hero.append(raw("p", "sub", S.mode === "variable" ? (r.limitDay && !r.capped && !(r.safeToday > 0) ? tt("Right now there is nothing left to use today after bills and money you keep aside.", "いまは、払うお金といま残しておくお金を引くと、今日使えるお金が残りません。") : r.limitDay && !r.capped ? (() => { const n = E.toDays(r.limitDay) - E.toDays(t) + 1; return tt("Planned to last " + n + " days (until " + fmtDate(r.limitDay) + "), even if no money comes in", "お金が入らなくても、" + n + "日先（" + fmtDate(r.limitDay) + "）までもつ額です"); })() : r.capped === "budget" ? tt("This estimate is based on your monthly income and bills.", "毎月の収入と支払いなどから出した目安です。") : r.capped ? tt("Your own daily limit", "自分で決めた1日分の金額です") : tt("Looking " + r.daysLeft + " days ahead", "これから" + r.daysLeft + "日分のお金で考えています")) : tt(r.daysLeft + (r.daysLeft === 1 ? " day" : " days") + " until payday", "次にお金が入る日まで、あと" + r.daysLeft + "日")));
     hero.append(raw("p", "sub", tt("This is an estimate of what you can still spend today on things like food and everyday items. Add money you don’t want to spend under “Money to keep aside.”", "食費や日用品などに、今日あと使える金額の目安です。残しておきたいお金は「いま残しておくお金」に入れられます。")), button(tt("Set money aside", "いま残しておくお金を設定する"), "link", () => { tab = "settings"; render(); setTimeout(() => { const f1 = document.getElementById("keep-block"); if (f1) f1.scrollIntoView({ block: "center" }); }, 50); }), button(tt("Change the picture at the top", "上の絵を変える"), "link", () => { tab = "settings"; render(); setTimeout(() => { const f2 = document.getElementById("c-art"); if (f2) f2.scrollIntoView({ block: "center" }); }, 50); }));
     hero.append(button("Re-enter how much money you have now", "link", () => goMoneyNow()));
-    const spentT = S.spends.filter((x) => x.date === t).reduce((a, x) => a + x.amount, 0);
+    const spentT = r.spentToday; // 「もう残高に入っている」と答えた分は、二重に足さない
     if ((Number(S.keepAmount) || 0) > 0 && (Number(S.keepAmount) || 0) > r.available + spentT) hero.append(note(tt("The money you keep aside (" + fmt(S.keepAmount) + ") is more than the money you have (" + fmt(r.available + spentT) + "), so you can use 0 today. If this doesn’t look right, check “Money to keep aside” in Settings.", "いま残しておくお金（" + fmt(S.keepAmount) + "）が、持っているお金（" + fmt(r.available + spentT) + "）より多いので、今日使えるお金は0です。思っていた額と違うときは、「設定」の「いま残しておくお金」を見直してください。")));
     if (r.overToday > 0) hero.append(note(tt("You spent " + fmt(r.overToday) + " more than today’s amount. That’s okay. Tomorrow’s amount will change automatically.", "今日使えるお金より " + fmt(r.overToday) + " 多く使いました。大丈夫です。明日使える金額は自動で変わります。")));
     if (r.shortDate) hero.append(note(tt("By " + fmtDate(r.shortDate) + ", your planned bills and set-asides are estimated to leave you " + fmt(r.shortAmount) + " short." + (Number(S.monthlyIncome) > 0 ? " This estimate may include your expected monthly income." : "") + " Record money when it arrives to update the estimate.", fmtDate(r.shortDate) + "までに払うお金といま残しておくお金を合わせると、" + fmt(r.shortAmount) + " 足りなくなる見込みです。" + (Number(S.monthlyIncome) > 0 ? "（「ふつうの月の収入」を入れて考えています）" : "") + "お金が入ったら記録すると、予想が新しくなります。")));
@@ -581,7 +610,11 @@
       view.append(sc);
     }
     if (S.sample) {
-      const sn = note(CFG.demo ? tt("Practice numbers.", "練習用の数字です。") : tt("These are practice numbers, not yours. When you tap “Use my own numbers”, the example records are cleared.", "これは練習用の数字です。あなたの数字ではありません。「自分の金額で始める」を押すと、例の記録は消えます。")); sn.append(" ", button("Use my own numbers", "link", () => { const lang = S.lang, cur = S.currency; S = fresh(); S.lang = lang; S.currency = cur; S.noSample = true; save(); render(); }));
+      const sn = note(CFG.demo ? tt("Practice numbers.", "練習用の数字です。") : tt("These are practice numbers, not yours. When you tap “Use my own numbers”, the example records are cleared.", "これは練習用の数字です。あなたの数字ではありません。「自分の金額で始める」を押すと、例の記録は消えます。")); sn.append(" ", (() => { let armed = false; const ub = button("Use my own numbers", "link", () => {
+        const b0 = S.bills[0], own = S.spends.length || S.income.length || (S.paid || []).length || (S.keeps || []).length || S.bills.length !== 1 || !/^(Rent \(sample\)|家賃（例）)$/.test(b0.name) || ![800, 60000].includes(b0.amount) || ![1500, 85000].includes(S.balance.amount);
+        if (own && !armed) { armed = true; let kept = false; try { const p = JSON.stringify(S); localStorage.setItem(KEY + ".before-restore", p); kept = localStorage.getItem(KEY + ".before-restore") === p; } catch (e) { kept = false; }
+          ub.textContent = tt("Tap again to clear and start", "もう一度押すと、消して始めます"); ub.before(raw("span", null, tt("This also clears the entries you added." + (kept ? " You can bring them back in Settings." : ""), "あなたが入れた記録も消えます。" + (kept ? "「設定」から元に戻せます。" : "")) + " ")); return; }
+        const lang = S.lang, cur = S.currency; S = fresh(); S.lang = lang; S.currency = cur; S.noSample = true; save(true); render(); }); return ub; })());
       const demoOrder = CFG.demo ? view.querySelector(".card") : null; if (demoOrder) demoOrder.after(sn); else view.insertBefore(sn, view.firstChild);
       if (CFG.demo && !S.demoTipDone) {
         const tip = el("section", "card"); tip.append(el("h2", null, tt("Try a sample purchase", "例の買い物を、ためしてみる")));
@@ -598,7 +631,7 @@
     }
     if (r.paydayPassed) {
       // 押したら、保存している給料日を次の回へ進める（毎月の人は、最初の「日」を覚えておく）
-      const adv = () => { if (!S.paydayDay) S.paydayDay = Number(String(S.payday).slice(8, 10)) || 0; S.payday = r.payday; save(); };
+      const adv = () => { if (S.cycle !== "monthly") delete S.paydayDay; else if (!S.paydayDay) S.paydayDay = Number(String(S.payday).slice(8, 10)) || 0; S.payday = r.payday; save(); };
       const n = note(tt("Your expected payday has passed. Did you receive the money?", "お金が入る予定の日を過ぎました。お金は入りましたか？")); n.append(" ", button(tt("Yes, received", "入った"), "link", () => { adv(); tab = "income"; render(); }), " ", button(tt("Not yet", "まだ"), "link", () => { adv(); render(); }));
       view.append(n);
     }
@@ -733,7 +766,7 @@
         }
         const it = el("div", "item"), l = el("div", "l"), r2 = el("div", "r");
         l.append(raw("div", null, fmtDate(x.date) + tt("  ", "　") + tr(x.cat)), x.memo ? raw("div", "sub", x.memo) : raw("span", null, ""));
-        r2.append(tapNum(fmt(x.amount), x.amount, (v) => { x.amount = v; save(); render(); }, null, null, tr(x.cat) + ", " + fmtDate(x.date)), el("br"), button(tt("Fix", "直す"), "link", () => { editSpendId = x.id; render(); }), button(tt("Delete", "削除"), "link danger", () => { S.spends = S.spends.filter((y) => y.id !== x.id); save(); render(); }));
+        r2.append(tapNum(fmt(x.amount), x.amount, (v) => { x.amount = v; save(); render(); }, null, null, tr(x.cat) + ", " + fmtDate(x.date)), el("br"), button(tt("Fix", "直す"), "link", () => { editSpendId = x.id; render(); }), button(tt("Delete", "削除"), "link danger", () => removeWithUndo(() => { S.spends = S.spends.filter((y) => y.id !== x.id); })));
         it.append(l, r2); ent.append(it);
       });
       if (list.length) lc.append(ent);
@@ -931,7 +964,7 @@
       const it = el("div", "item"); it.style.cssText = "display:block;padding:14px 0"; const l = el("div", "l");
       const dd = next ? E.toDays(next) - E.toDays(t) : null;
       const when = next ? md(next) + (dd === 0 ? tt(" (today)", "（今日）") : dd > 0 ? tt(" (in " + dd + " days)", "（あと" + dd + "日）") : tt(" (late)", "（過ぎています）")) : tr("No next payment");
-      { const sd = el("div", "sub"); sd.append(next ? tapDate(when, b.due || next, (v) => { rebasePaidOccurrence(b, v); save(); flash = tt("Payment date changed to " + md(v) + ".", "支払い日を" + md(v) + "に変えました。"); render(); }, b.name) : when, " · " + (EV[b.every] || (/^m(\d+)$/.test(b.every) ? tt("Every " + b.every.slice(1) + " months", b.every.slice(1) + "か月ごと") : b.every))); l.append(raw("div", null, b.name), sd); }
+      { const sd = el("div", "sub"); sd.append(next ? tapDate(when, next, (v) => { if (v !== next) rebasePaidOccurrence(b, v); save(); flash = tt("Payment date changed to " + md(v) + ".", "支払い日を" + md(v) + "に変えました。"); render(); }, b.name) : when, " · " + (EV[b.every] || (/^m(\d+)$/.test(b.every) ? tt("Every " + b.every.slice(1) + " months", b.every.slice(1) + "か月ごと") : b.every))); l.append(raw("div", null, b.name), sd); }
       if (next && r.payday && dd >= 0 && next < r.payday) l.append(raw("div", "sub", tt((varMode() ? "Within the next " + winN() + " days" : "Before payday") + " — counted in today’s amount", (varMode() ? "この先" + winN() + "日の中" : "次にお金が入る日より前") + "。今日使えるお金から引いています")));
       if (dd != null && dd < 0) l.append(raw("div", "sub", tt("The due date has passed. If you paid it, tap “Paid.” Until then, it isn’t counted as money you can spend.", "支払い日を過ぎています。払ったら「払った」を押してください。押すまでは、払うお金として取っておきます。")));
       if (E.monthsOf(b.every) > 1) l.append(raw("div", "sub", tt("Monthly share: " + fmt(b.amount / E.monthsOf(b.every)) + ". The app doesn’t save this money for you.", "1か月あたりの目安：" + fmt(b.amount / E.monthsOf(b.every)) + "。自動では貯まりません。")));
@@ -952,7 +985,7 @@
         render();
       };
       const rr = el("div", "r"); rr.style.cssText = "display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap;gap:8px;margin-top:10px;text-align:left"; rr.append(tapNum(fmt(b.amount), b.amount, (v) => { b.amount = v; save(); render(); }, null, null, b.name));
-      if (next) rr.append(button("Paid", "link", () => { if (reconcile) { overdueChoiceId = choiceKey; render(); return; } finishPaid(false); }));
+      if (next) rr.append(button("Paid", "link", () => { if (doubleTap("paid|" + b.id)) return; if (reconcile) { overdueChoiceId = choiceKey; render(); return; } finishPaid(false); }));
       if (reconcile && overdueChoiceId === choiceKey) {
         l.append(raw("p", "sub", tt("Is this payment already included in the balance you entered?", "この支払いは、入力した残高にもう含まれていますか？")));
         rr.append(button(tt("Yes, already included", "はい、もう含まれている"), "link", () => finishPaid(true)),
@@ -960,7 +993,7 @@
           button(tt("Cancel", "やめる"), "link", () => { overdueChoiceId = null; render(); }));
       }
       rr.append(button("Edit", "link", () => { editBillId = b.id; render(); }));
-      rr.append(button("Remove", "link danger", () => { S.bills = S.bills.filter((x) => x.id !== b.id); save(); render(); }));
+      rr.append(button("Remove", "link danger", () => removeWithUndo(() => { S.bills = S.bills.filter((x) => x.id !== b.id); })));
       it.append(l, rr); list.append(it);
     });
     c.append(list); view.append(c);
@@ -984,13 +1017,14 @@
     const cm = input("b-cm", "number", 5, { min: 1, max: 60, step: 1, inputmode: "numeric" }); const cmf = field(tt("Every how many months? (1–60)", "何か月おき？（1〜60）"), cm);
     const syncCm = () => { cmf.style.display = ev.value === "custom" ? "" : "none"; }; ev.addEventListener("change", syncCm);
     const everyVal = () => { if (ev.value !== "custom") return ev.value; const n = Math.min(60, Math.max(1, Math.round(Number(cm.value) || 1))); return n === 1 ? "month" : n === 3 ? "quarter" : n === 12 ? "year" : "m" + n; };
-    const until = input("b-until", "date", "");
-    if (eb) { name.value = eb.name; amt.value = String(eb.amount); if (EV[eb.every]) ev.value = eb.every; else { ev.value = "custom"; cm.value = String(E.monthsOf(eb.every)); } due.value = eb.due; until.value = eb.until || ""; }
+    const until = input("b-until", "date", ""), shownDue = eb ? (odOf(eb) || E.nextDue(eb, t) || eb.due) : ""; // 直す画面には、何か月も前の登録日ではなく、次の支払い日を出す
+    if (eb) { name.value = eb.name; amt.value = String(eb.amount); if (EV[eb.every]) ev.value = eb.every; else { ev.value = "custom"; cm.value = String(E.monthsOf(eb.every)); } due.value = shownDue; until.value = eb.until || ""; }
     wrap.append(field("Name", name), tpl, errEl, field("Amount", amt), field("How often do you pay this?", ev), cmf, field("Next due date", due), field("Final payment date (optional)", until));
     const add = button("Add payment", "primary", () => {
       const a = num(amt.value);
       if (!name.value.trim() || isNaN(a) || a <= 0 || !due.value) { errEl.hidden = false; errEl.textContent = tr("Enter a name, amount, and date."); errEl.scrollIntoView({ block: "center" }); return; }
-      if (eb) { eb.name = name.value.trim(); eb.amount = a; eb.every = everyVal(); if (eb.due !== due.value) rebasePaidOccurrence(eb, due.value); if (until.value) eb.until = until.value; else delete eb.until; editBillId = null; save(); flash = tt("Saved.", "保存しました。"); render(); return; }
+      if (until.value && until.value < due.value) { errEl.hidden = false; errEl.textContent = tt("The final payment date is before the next due date. Check the two dates.", "最後の支払い日が、次の支払い日より前になっています。2つの日付を確かめてください。"); errEl.scrollIntoView({ block: "center" }); return; }
+      if (eb) { eb.name = name.value.trim(); eb.amount = a; eb.every = everyVal(); if (shownDue !== due.value) rebasePaidOccurrence(eb, due.value); if (until.value) eb.until = until.value; else delete eb.until; editBillId = null; save(); flash = tt("Saved.", "保存しました。"); render(); return; }
       if (due.value < t) { errEl.hidden = false; errEl.textContent = tt("A new payment must start today or later. Check the next due date before adding it.", "新しい支払い予定は今日以降の日付にしてください。追加する前に、次の支払い日を確かめてください。"); errEl.scrollIntoView({ block: "center" }); return; }
       const nb = { id: uid(), name: name.value.trim(), amount: a, every: everyVal(), due: due.value }; if (until.value) nb.until = until.value;
       S.bills.push(nb); save(); flash = ""; render();
@@ -1015,7 +1049,7 @@
     const pd = input("i-pd", "date", S.payday || t); const cyc = select("i-cyc", { weekly: tr("Weekly"), biweekly: tr("Every 2 weeks"), semimonthly: tr("Twice a month (1st & 15th)"), monthly: tr("Monthly") }, S.cycle);
     const pdw = el("div"); pdw.style.cssText = "display:flex;flex-direction:column;gap:12px"; pdw.append(field("When will you get paid next?", pd), field("How often do you get paid?", cyc)); pdw.style.display = S.mode === "variable" ? "none" : "flex";
     mode.addEventListener("change", () => { S.mode = mode.value; if (S.mode === "regular" && !S.payday) S.payday = t; save(); render(); });
-    pd.addEventListener("change", () => { if (pd.value) { S.payday = pd.value; delete S.paydayDay; save(); } }); cyc.addEventListener("change", () => { S.cycle = cyc.value; save(); });
+    pd.addEventListener("change", () => { if (pd.value) { S.payday = pd.value; delete S.paydayDay; save(); } }); cyc.addEventListener("change", () => { S.cycle = cyc.value; delete S.paydayDay; save(); });
     wrap.append(field("Which one is right for you?", mode), pdw); m.append(wrap);
     if (S.mode === "variable") { const p = el("p", "sub", "Only money you have received counts in today’s amount. Money you’re waiting for is shown separately."); p.style.marginTop = "10px"; m.append(p); }
     view.append(m);
@@ -1040,7 +1074,7 @@
           markReceived(false);
         }));
       }
-      r.append(button("Remove", "link danger", () => { taxOff(i); S.income = S.income.filter((x) => x.id !== i.id); save(); render(); }));
+      r.append(button("Remove", "link danger", () => removeWithUndo(() => { taxOff(i); S.income = S.income.filter((x) => x.id !== i.id); })));
       it.append(left, r); list.append(it);
     });
     l.append(list); view.append(l);
@@ -1088,12 +1122,12 @@
       const cd = input("c-cd", "number", S.cushionDays == null ? 30 : S.cushionDays, { min: 0, max: 90, inputmode: "numeric" }); cd.addEventListener("change", () => { S.cushionDays = Math.min(90, Math.max(0, parseInt(cd.value, 10) || 0)); save(); render(); });
       gC.append(field2(tt("Extra days to prepare for (0–90)", "その先に備える日数（0〜90日）"), tt("Choose how many additional days of payments to prepare for after that period. Enter 0 for none.", "見る期間の次の日から、さらに何日分の支払いに備えるか決めます。0なら追加しません。"), cd)); }
     if (S.mode === "variable") { const mi = input("c-mi", "number", S.monthlyIncome || 0, { min: 0, step: "any" }); mi.addEventListener("change", () => { const v = rdNum(mi, S.monthlyIncome || 0); if (v == null) return; S.monthlyIncome = Math.max(0, v); save(); render(); }); gC.append(field2(tt("Income in a normal month", "ふつうの月の収入"), tt("About how much comes in during a normal month? (Optional. If you enter it, the app keeps the daily amount within your monthly income. 0 = none)", "ふつうの月に入るお金の目安を入れます。今日使える金額の上限を考えるときに使います。入れないときは0のままで大丈夫です。"), mi)); }
-    if (S.mode === "variable") { const ms = input("c-ms", "number", S.monthlySetAside || 0, { min: 0, step: "any" }); ms.addEventListener("change", () => { const v = rdNum(ms, S.monthlySetAside || 0); if (v == null) return; S.monthlySetAside = Math.max(0, v); save(); render(); }); gC.append(field2(tt("Planned monthly savings", "毎月残す予定のお金"), tt("For example, 20,000. This is used in the monthly plan when you enter your expected monthly income, and in the monthly amount shown on the Payments screen. It is not automatically added to your set-aside balance. To exclude a fixed amount you already have from money available to spend, use section 2, “Money to keep aside,” above.", "毎月、残したい金額の予定です（例：2万円）。「ふつうの月の収入」を入れたとき、月の計画や月の支払いの目安に使います。自動では貯まりません。いま持っているお金から残す額は、ここではなく②「いま残しておくお金」に入れてください。入れないときは0のままで大丈夫です。"), ms)); }
+    if (S.mode === "variable") { const ms = input("c-ms", "number", S.monthlySetAside || 0, { min: 0, step: "any" }); ms.addEventListener("change", () => { const v = rdNum(ms, S.monthlySetAside || 0); if (v == null) return; S.monthlySetAside = Math.max(0, v); save(); render(); }); gC.append(field2(tt("Planned monthly savings", "毎月残す予定のお金"), tt("For example, 200. This is used in the monthly plan when you enter your expected monthly income, and in the monthly amount shown on the Payments screen. It is not automatically added to your set-aside balance. To exclude a fixed amount you already have from money available to spend, use section 2, “Money to keep aside,” above.", "毎月、残したい金額の予定です（例：2万円）。「ふつうの月の収入」を入れたとき、月の計画や月の支払いの目安に使います。自動では貯まりません。いま持っているお金から残す額は、ここではなく②「いま残しておくお金」に入れてください。入れないときは0のままで大丈夫です。"), ms)); }
     { const dc = input("c-dc", "number", S.dailyCap || 0, { min: 0, step: "any" }); dc.addEventListener("change", () => { const v = rdNum(dc, S.dailyCap || 0); if (v == null) return; S.dailyCap = Math.max(0, v); save(); render(); }); gC.append(field(tt("Daily spending limit (0 = none)", "上限の額（0＝決めない）"), dc)); }
     { const tp = input("c-tax", "number", S.taxPct || 0, { min: 0, max: 60, step: "any" }); tp.addEventListener("change", () => { const raw0 = rdNum(tp, S.taxPct || 0, true); if (raw0 == null) return; S.taxPct = Math.min(60, Math.max(0, raw0)); save(); if (raw0 > 60 || raw0 < 0) flash = tt("Enter a percentage from 0 to 60. We changed it to " + S.taxPct + "%. To set aside a fixed amount, use “Add something to set aside” above.", "この欄は0〜60の「％」なので、" + S.taxPct + " にしました。金額を取っておきたいときは、上の「いま残しておくお金を追加」に入れてください。"); render(); });
       const taxDet = el("details", "more"); if (S.taxPct > 0) taxDet.open = true; taxDet.append(raw("summary", null, tt("Tax set-aside (optional, for income without tax taken out)", "税金の自動取り分（税金が引かれずに入る人向け・使わなくてOK）"))); taxDet.append(field(tt("Tax set-aside (%): Enter a number from 0 to 60, not an amount of money. When you record money as received, the app sets aside this percentage for tax. 0 = off. This applies only to money you record as received from now on. It does not move money in your bank.", "入金のうち、税金用に残す割合を0〜60で入れます。金額ではありません（例：20なら、10万円入ると2万円）。これから「入った」と記録するお金に使います。アプリ内で分けるだけで、銀行のお金は動きません。使わないときは0のままで大丈夫です。"), tp)); gB.append(taxDet); }
     { // いま残しておくお金：名前と金額を、いくつでも
-      const kb = el("div"); kb.id = "keep-block"; kb.append(raw("label", null, tt("Money to keep aside: an amount you want to leave untouched (for example, 200,000 for emergencies). The app subtracts it when working out money available to spend; it does not move money or guarantee that the amount stays in your account.", "いま残しておくお金：使わずに残したい額（例：もしもの時の20万円）。アプリは、使えるお金を出す時に、この額を引きます。銀行のお金は動かず、残ることを約束するものでもありません。")));
+      const kb = el("div"); kb.id = "keep-block"; kb.append(raw("label", null, tt("Money to keep aside: an amount you want to leave untouched (for example, 500 for emergencies). The app subtracts it when working out money available to spend; it does not move money or guarantee that the amount stays in your account.", "いま残しておくお金：使わずに残したい額（例：もしもの時の20万円）。アプリは、使えるお金を出す時に、この額を引きます。銀行のお金は動かず、残ることを約束するものでもありません。")));
       (S.keeps || []).forEach((k) => {
         const r1 = el("div", "keeprow");
         const nm = input("kn-" + k.id, "text", k.name, { placeholder: tt("Name", "名前") }), am = input("ka-" + k.id, "number", k.amount, { min: 0, step: "any", placeholder: "0" });
@@ -1197,8 +1231,8 @@
     row.append(field("Load a saved copy", fi));
     row.append(raw("p", "sub", tt("Restoring replaces your current records with the selected saved records. Your previous records are kept, so you can undo right away.", "読み込むと、いまの記録が選んだ記録に入れかわります。入れかわる前の記録は残るので、すぐなら元に戻せます。")));
     { let prevRaw = null; try { prevRaw = localStorage.getItem(KEY + ".before-restore"); } catch (e) {}
-      if (prevRaw) row.append(button(tt("Go back to my previous information", "戻す前の記録に戻す"), "", () => { const cur = S; try { const o = JSON.parse(prevRaw); S = fromSaved(o); save(); if (saveFailed) { S = cur; say(tt("Couldn’t restore your previous information. Please try again.", "元に戻せませんでした。もう一度試してください。")); return; } localStorage.removeItem(KEY + ".before-restore"); flash = tt("Your previous information has been restored.", "戻す前の記録に戻しました。"); render(); } catch (e) { S = cur; say(tt("Couldn’t restore your previous information. Please try again.", "元に戻せませんでした。もう一度試してください。")); } })); }
-    let armed = false; const er = button("Delete all saved information", "danger", () => { if (!armed) { armed = true; er.textContent = tr("Tap again to delete it all."); return; } const lang = S.lang, cur0 = S.currency; S = fresh(); S.lang = lang; S.currency = cur0; S.noSample = true; save(); flash = ""; render(); }); row.append(er);
+      if (prevRaw) row.append(button(tt("Go back to my previous information", "戻す前の記録に戻す"), "", () => { const cur = S; try { const o = JSON.parse(prevRaw); S = fromSaved(o); save(true); if (saveFailed) { S = cur; say(tt("Couldn’t restore your previous information. Please try again.", "元に戻せませんでした。もう一度試してください。")); return; } localStorage.removeItem(KEY + ".before-restore"); flash = tt("Your previous information has been restored.", "戻す前の記録に戻しました。"); render(); } catch (e) { S = cur; say(tt("Couldn’t restore your previous information. Please try again.", "元に戻せませんでした。もう一度試してください。")); } })); }
+    let armed = false; const er = button("Delete all saved information", "danger", () => { if (!armed) { armed = true; er.textContent = tr("Tap again to delete it all."); return; } const lang = S.lang, cur0 = S.currency; S = fresh(); S.lang = lang; S.currency = cur0; S.noSample = true; save(true); flash = ""; render(); }); row.append(er);
     b.append(row); view.append(b);
     const h = el("section", "card"); h.append(el("h2", null, "How we work out today’s amount"));
     h.append(raw("p", "sub", varMode()
@@ -1231,7 +1265,8 @@
     if (saveFailed && !(loadBroken && !brokenKept && !rawDownloaded)) { const W = tt("Your information couldn’t be saved on this device. Storage may be full or blocked. If you can open Settings, use “Save a copy” to back up your current information.", "このスマホやパソコンに記録を保存できませんでした。保存場所がいっぱいか、使えない設定になっているかもしれません。「設定」が開ければ、下の方の「記録をファイルに保存」で、いまの記録を残してください。"); if (flash.indexOf(W) < 0) flash = W + (flash ? " " + flash : ""); }
     document.documentElement.lang = S.lang === "ja" ? "ja" : "en";
     document.querySelectorAll(".tabs button").forEach((b) => { const activeTab = (tab === "bills" || tab === "income") ? "month" : tab; const on = b.dataset.tab === activeTab; b.classList.toggle("on", on); if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); const labels = { today: ["Home", "ホーム"], month: ["Budget", "家計"], plan: ["Calendar", "カレンダー"], settings: ["Settings", "設定"] }; const symbols = { today: "⌂", month: "▥", plan: "▦", settings: "♙" }; b.textContent = ""; const glyph = raw("span", "tab-symbol", symbols[b.dataset.tab]); glyph.setAttribute("aria-hidden", "true"); b.append(glyph, document.createTextNode(tt(...labels[b.dataset.tab]))); });
-    if (flash) { const n = note(flash); n.setAttribute("role", "status"); n.tabIndex = -1; view.append(n); if (focusFlash) { focusFlash = false; n.focus(); } }
+    const undoRaw = undoSnap; undoSnap = null;
+    if (flash) { const n = note(flash); if (undoRaw) n.append(" ", button(tt("Undo delete", "削除を取り消す"), "link", () => { S = fromSaved(JSON.parse(undoRaw)); save(); flash = tt("Restored.", "元に戻しました。"); render(); })); n.setAttribute("role", "status"); n.tabIndex = -1; view.append(n); if (focusFlash) { focusFlash = false; n.focus(); } }
     if (!S.setup) { $(".tabs").hidden = true; setupView(); return; }
     $(".tabs").hidden = false;
     if (tab === "month" || tab === "bills" || tab === "income") view.append(budgetSwitch());
@@ -1246,7 +1281,7 @@
   // 開いたまま日付が変わったら（夜中の0時・別のアプリから戻った時）、新しい日で描き直す。入力中の欄があれば邪魔しない
   let shownDay = todayStr();
   const dayCheck = () => { const d = todayStr(); if (d !== shownDay) { const ae = document.activeElement; const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.value; if (!typing) { shownDay = d; render(); } } };
-  setInterval(dayCheck, 1000); document.addEventListener("visibilitychange", () => { if (!document.hidden) dayCheck(); }); window.addEventListener("focus", dayCheck);
+  setInterval(dayCheck, 1000); document.addEventListener("visibilitychange", () => { if (!document.hidden) { syncWindow(); dayCheck(); } }); window.addEventListener("focus", () => { syncWindow(); dayCheck(); }); window.addEventListener("storage", (e) => { if (e.key === KEY) syncWindow(); });
   render();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 })();
