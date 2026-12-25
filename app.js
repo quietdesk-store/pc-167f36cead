@@ -625,7 +625,11 @@
     if (!S.sample && S.setup && !S.guideDone && S.spends.length === 0) {
       const g = el("section", "card"); g.append(el("h2", null, tt("Start with these 3 steps", "まず、この3つだけ")));
       const ol = el("ol", "sub"); ol.style.cssText = "margin:6px 0 10px 20px;padding:0;line-height:1.7";
-      ol.append(raw("li", null, tt("Check the number above. If it looks wrong, tap “Re-enter how much money you have now.”", "「いま持っているお金」を見ます。実際の金額と違うときは、「いま持っているお金を入れ直す」を押します。")), raw("li", null, tt("When you spend money, tap “Record today’s spending” above.", "お金を使ったら、上の「今日使ったお金を記録」を押して入れます。")), raw("li", null, tt("When money comes in, add it under Income. When you pay a bill, tap “Paid” under Payments.", "お金が入ったら「収入」に、支払いをしたら「支払い予定」で「払った」を押します。")));
+      // 2026-12-25 1つ目を「給料日までに払うものを足す」に（入れ忘れると、今日の額が多く出るため）。残高は最初の設定で入れたばかりなので外した
+      const l1 = el("li"), n1 = S.bills.length, lb = button(n1 ? tt("Add another bill", "ほかの支払いも足す") : tt("Add your bills", "支払いを足す"), "link", () => { tab = "bills"; flash = ""; render(); const f = document.getElementById("b-name"); if (f) { const dt = f.closest("details"); if (dt) dt.open = true; f.scrollIntoView({ block: "center" }); } });
+      lb.style.margin = "-12px 0"; // 押せる広さは残したまま、行の間だけを詰める
+      l1.append(lb, raw("span", null, n1 ? tt(" due before payday. Added so far: " + n1 + ".", "（給料日までに払うもの）。いま" + n1 + "件入っています。") : tt(" due before payday, such as rent. Without them, today’s number can look too high.", "（家賃など、給料日までに払うもの）。入れないと、今日の金額が多めに出ることがあります。")));
+      ol.append(l1, raw("li", null, tt("When you spend, use “Record today’s spending” below.", "お金を使ったら、下の「今日使ったお金を記録」に入れます。")), raw("li", null, tt("When money comes in, add it under Income. When you pay a bill, tap “Paid” under Payments.", "お金が入ったら「収入」に、支払いをしたら「支払い予定」で「払った」を押します。")));
       g.append(ol, button(tt("Got it, hide this", "分かった（この案内を消す）"), "link", () => { S.guideDone = true; save(); render(); }));
       view.insertBefore(g, view.firstChild);
     }
